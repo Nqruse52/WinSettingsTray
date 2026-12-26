@@ -3,10 +3,17 @@ use crate::config::{
 };
 use crate::util::wide;
 use crate::{icon, launcher, startup};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -293,7 +300,168 @@ unsafe fn sync_tray(state: &mut TrayState) {
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     } else if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
         state.tray_icon_added = true;
+        std::thread::spawn(promote_tray_icon_if_unset);
     }
+}
+
+/// Promotes the tray icon out of the Windows 11 overflow area on first registration by setting
+/// `IsPromoted = 1` under `HKCU\Control Panel\NotifyIconSettings\<id>` only when the value is
+/// not yet defined (preserving any later user preference).
+fn promote_tray_icon_if_unset() {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    for delay_ms in [200u64, 300, 300, 500, 500, 500] {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        if unsafe { try_promote_once(&exe_path) } {
+            break;
+        }
+    }
+}
+
+unsafe fn try_promote_once(exe_path: &Path) -> bool {
+    let root_subkey = wide(r"Control Panel\NotifyIconSettings");
+    let mut root: HKEY = null_mut();
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        root_subkey.as_ptr(),
+        0,
+        KEY_READ,
+        &mut root,
+    ) != ERROR_SUCCESS
+    {
+        // Key does not exist (e.g. older Windows versions); stop retrying.
+        return true;
+    }
+
+    let val_exec = wide("ExecutablePath");
+    let val_promoted = wide("IsPromoted");
+    let mut index: u32 = 0;
+    let mut found = false;
+
+    loop {
+        let mut name_buf = [0u16; 128];
+        let mut name_len = name_buf.len() as u32;
+        let status = RegEnumKeyExW(
+            root,
+            index,
+            name_buf.as_mut_ptr(),
+            &mut name_len,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        index += 1;
+        if status != ERROR_SUCCESS {
+            continue;
+        }
+
+        let mut sub: HKEY = null_mut();
+        if RegOpenKeyExW(
+            root,
+            name_buf.as_ptr(),
+            0,
+            KEY_READ | KEY_SET_VALUE,
+            &mut sub,
+        ) != ERROR_SUCCESS
+        {
+            continue;
+        }
+
+        if let Some(reg_exec_path) = read_reg_sz(sub, &val_exec) {
+            if matches_executable_path(&reg_exec_path, exe_path) {
+                found = true;
+                let mut val_type: REG_VALUE_TYPE = 0;
+                let mut data_len: u32 = 0;
+                let q = RegQueryValueExW(
+                    sub,
+                    val_promoted.as_ptr(),
+                    null_mut(),
+                    &mut val_type,
+                    null_mut(),
+                    &mut data_len,
+                );
+                if q == ERROR_FILE_NOT_FOUND {
+                    let one: u32 = 1;
+                    let _ = RegSetValueExW(
+                        sub,
+                        val_promoted.as_ptr(),
+                        0,
+                        REG_DWORD,
+                        (&one as *const u32).cast::<u8>(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
+            }
+        }
+
+        RegCloseKey(sub);
+        if found {
+            break;
+        }
+    }
+
+    RegCloseKey(root);
+    found
+}
+
+unsafe fn read_reg_sz(key: HKEY, value_name: &[u16]) -> Option<String> {
+    let mut val_type: REG_VALUE_TYPE = 0;
+    let mut byte_len: u32 = 0;
+    if RegQueryValueExW(
+        key,
+        value_name.as_ptr(),
+        null_mut(),
+        &mut val_type,
+        null_mut(),
+        &mut byte_len,
+    ) != ERROR_SUCCESS
+        || val_type != REG_SZ
+        || byte_len < 2
+    {
+        return None;
+    }
+
+    let u16_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    let mut actual_len = byte_len;
+    if RegQueryValueExW(
+        key,
+        value_name.as_ptr(),
+        null_mut(),
+        &mut val_type,
+        buf.as_mut_ptr().cast::<u8>(),
+        &mut actual_len,
+    ) != ERROR_SUCCESS
+    {
+        return None;
+    }
+
+    let trimmed = buf
+        .iter()
+        .position(|&c| c == 0)
+        .map(|pos| &buf[..pos])
+        .unwrap_or(&buf);
+    Some(String::from_utf16_lossy(trimmed))
+}
+
+fn matches_executable_path(reg_path: &str, exe_path: &Path) -> bool {
+    let exe_str = exe_path.to_string_lossy();
+    if reg_path.eq_ignore_ascii_case(&exe_str) {
+        return true;
+    }
+    if reg_path.starts_with('{') {
+        if let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) {
+            let suffix = format!("\\{exe_name}");
+            return reg_path.len() >= suffix.len()
+                && reg_path[reg_path.len() - suffix.len()..].eq_ignore_ascii_case(&suffix);
+        }
+    }
+    false
 }
 
 unsafe fn remove_tray_icon(state: &mut TrayState) {
@@ -567,5 +735,22 @@ mod tests {
         assert_eq!(escape_menu_text("Bluetooth & Devices"), "Bluetooth && Devices");
         assert_eq!(escape_menu_text("A & B & C"), "A && B && C");
         assert_eq!(escape_menu_text("サウンド"), "サウンド");
+    }
+
+    #[test]
+    fn matches_notify_icon_executable_paths() {
+        let exe = Path::new(r"D:\Tools\WinSettingsTray\WinSettingsTray.exe");
+        assert!(matches_executable_path(
+            r"d:\tools\winsettingstray\winsettingstray.exe",
+            exe
+        ));
+        assert!(matches_executable_path(
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WinSettingsTray.exe",
+            exe
+        ));
+        assert!(!matches_executable_path(
+            r"D:\Other\WinSettingsTray.exe",
+            exe
+        ));
     }
 }

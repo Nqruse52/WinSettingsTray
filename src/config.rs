@@ -54,7 +54,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            startup_enabled: false,
+            startup_enabled: true,
             left_click_target: None,
             left_click_args: None,
             pinned: vec![
